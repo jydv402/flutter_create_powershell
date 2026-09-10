@@ -21,8 +21,77 @@ jobs:
         shell: pwsh
         run: .\build\build.ps1
 
+      - name: Sign release artifact
+        shell: pwsh
+        env:
+          CODE_SIGNING_CERTIFICATE_BASE64: ${{ secrets.CODE_SIGNING_CERTIFICATE_BASE64 }}
+          CODE_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.CODE_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:CODE_SIGNING_CERTIFICATE_BASE64) -or
+              [string]::IsNullOrWhiteSpace($env:CODE_SIGNING_CERTIFICATE_PASSWORD)) {
+              throw "Code-signing certificate secrets are not configured."
+          }
+
+          $certificatePath = Join-Path $env:RUNNER_TEMP "flutter-create-code-signing.pfx"
+          $certificateBytes = [Convert]::FromBase64String($env:CODE_SIGNING_CERTIFICATE_BASE64)
+          [IO.File]::WriteAllBytes($certificatePath, $certificateBytes)
+
+          try {
+              $securePassword = ConvertTo-SecureString `
+                  -String $env:CODE_SIGNING_CERTIFICATE_PASSWORD `
+                  -AsPlainText `
+                  -Force
+              $importParameters = @{
+                  FilePath = $certificatePath
+                  CertStoreLocation = "Cert:\CurrentUser\My"
+                  Password = $securePassword
+              }
+              $certificate = Import-PfxCertificate @importParameters
+                  -Password $securePassword
+
+              if ($null -eq $certificate) {
+                  throw "The code-signing certificate could not be imported."
+              }
+
+              $artifactPath = Join-Path $PWD "dist\flutter_create.ps1"
+              $signature = Set-AuthenticodeSignature `
+                  -FilePath $artifactPath `
+                  -Certificate $certificate `
+                  -TimestampServer "http://timestamp.digicert.com"
+
+              if ($signature.Status -ne "Valid") {
+                  throw "The release artifact signature is not valid: $($signature.Status)."
+              }
+
+              $verifiedSignature = Get-AuthenticodeSignature -FilePath $artifactPath
+              if ($verifiedSignature.Status -ne "Valid") {
+                  throw "Signature verification failed: $($verifiedSignature.Status)."
+              }
+
+              Write-Host "Signed by: $($verifiedSignature.SignerCertificate.Subject)"
+          }
+          finally {
+              Remove-Item -LiteralPath $certificatePath -Force -ErrorAction SilentlyContinue
+              if ($null -ne $certificate) {
+                  Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -Force -ErrorAction SilentlyContinue
+              }
+          }
+
+      - name: Create release checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $artifactPath = Join-Path $PWD "dist\flutter_create.ps1"
+          $checksumPath = Join-Path $PWD "dist\flutter_create.ps1.sha256"
+          $hash = (Get-FileHash -Path $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  flutter_create.ps1" | Set-Content -Path $checksumPath -Encoding utf8
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/flutter_create.ps1
+          files: |
+            dist/flutter_create.ps1
+            dist/flutter_create.ps1.sha256
           generate_release_notes: true
